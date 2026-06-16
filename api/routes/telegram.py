@@ -1,15 +1,19 @@
 """Telegram bot — webhook handler integrated into the FastAPI app."""
 
+import os
 import json
 import httpx
 from fastapi import APIRouter, Request
-from config import TELEGRAM_BOT_TOKEN, NVIDIA_API_KEY
 from agent.core import create_chat, send_message
 from services.user_service import get_user_by_name, create_user
 
 router = APIRouter(tags=["telegram"])
 
-TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
+
+def _get_telegram_api() -> str:
+    """Build Telegram API base URL at call time (not import time)."""
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    return f"https://api.telegram.org/bot{token}"
 
 # In-memory conversation store (keyed by telegram chat_id)
 # For production, move this to Redis or Supabase
@@ -18,8 +22,9 @@ _conversations: dict[int, dict] = {}
 
 def _send_telegram_message(chat_id: int, text: str):
     """Send a text message back to the Telegram user."""
+    api = _get_telegram_api()
     with httpx.Client() as client:
-        client.post(f"{TELEGRAM_API}/sendMessage", json={
+        client.post(f"{api}/sendMessage", json={
             "chat_id": chat_id,
             "text": text,
             "parse_mode": "Markdown",
@@ -28,24 +33,24 @@ def _send_telegram_message(chat_id: int, text: str):
 
 def _transcribe_voice(file_id: str) -> str:
     """Download a Telegram voice message and transcribe it using NVIDIA NIM."""
+    api = _get_telegram_api()
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
     with httpx.Client() as client:
         # Get file path from Telegram
-        resp = client.get(f"{TELEGRAM_API}/getFile", params={"file_id": file_id})
+        resp = client.get(f"{api}/getFile", params={"file_id": file_id})
         file_path = resp.json()["result"]["file_path"]
 
         # Download the audio file
         audio_resp = client.get(
-            f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
+            f"https://api.telegram.org/file/bot{token}/{file_path}"
         )
         audio_bytes = audio_resp.content
 
     # Use OpenAI-compatible Whisper endpoint on NVIDIA NIM
-    # If NVIDIA doesn't support STT, fallback: use OpenAI Whisper API
-    # For now, use the OpenAI SDK's audio transcription
     from openai import OpenAI
     whisper_client = OpenAI(
         base_url="https://integrate.api.nvidia.com/v1",
-        api_key=NVIDIA_API_KEY,
+        api_key=os.getenv("NVIDIA_API_KEY"),
     )
 
     # Write temp file for the API (Whisper needs a file-like object)
