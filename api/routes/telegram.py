@@ -53,7 +53,7 @@ def _transcribe_voice(file_id: str) -> str:
     )
 
     # Write temp file for the API (Whisper needs a file-like object)
-    import tempfile, os
+    import tempfile
     with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as f:
         f.write(audio_bytes)
         temp_path = f.name
