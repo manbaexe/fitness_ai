@@ -1,7 +1,7 @@
 from db.client import query, insert, update, delete
 from services.user_service import get_user_by_id
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
+from services.food_service import get_or_create_food
+from datetime import datetime, timedelta, timezone
 
 # Schema (deployed):
 #   meals(id, user_id, meal_description NOT NULL, meal_type CHECK in
@@ -12,8 +12,17 @@ from zoneinfo import ZoneInfo
 #   user_frequent_meals(id, user_id, alias, meal_items_json jsonb,
 #                       usage_count int default 1, created_at)
 
-DEFAULT_TZ = "Asia/Kolkata"
 VALID_MEAL_TYPES = {"breakfast", "lunch", "dinner", "snack"}
+
+
+def _now():
+    """Current time as UTC ISO string. Simple, no timezone DB needed."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _today():
+    """Today's date as YYYY-MM-DD (local machine time)."""
+    return datetime.now().date()
 
 
 # ---------- meal logging ----------
@@ -23,16 +32,16 @@ def log_meal(user_id: str, meal_description: str, items: list,
     """Log a meal with its items. `items` is a list of dicts with keys:
     food_name, quantity, unit, calories, protein_g, carbs_g, fat_g.
     Totals are computed from items and stored on the meal row.
-    `logged_for` is an ISO-8601 timestamp; defaults to now in user's timezone."""
+    `logged_for` is an ISO-8601 timestamp; defaults to now (UTC)."""
 
     if not logged_for:
-        logged_for = _now_in_user_tz(user_id).isoformat()
+        logged_for = _now()
 
     if meal_type and meal_type not in VALID_MEAL_TYPES:
         raise ValueError(
             f"meal_type must be one of {sorted(VALID_MEAL_TYPES)}, got {meal_type!r}")
 
-    cleaned_items = [_clean_item(it) for it in items]
+    cleaned_items = [_clean_item(it, user_id) for it in items]
     totals = _sum_items(cleaned_items)
 
     meal_data = {
@@ -61,9 +70,7 @@ def log_meal(user_id: str, meal_description: str, items: list,
 
 def update_meal(meal_id: str, meal_description: str = None,
                 meal_type: str = None, logged_for: str = None):
-    """Update a meal's description, type, or logged_for timestamp.
-    Items are edited via add_items_to_meal / delete_meal_item; if items change,
-    use recalculate_meal_totals to keep the cached totals in sync."""
+    """Update a meal's description, type, or logged_for timestamp."""
 
     updates = {}
     if meal_description is not None:
@@ -83,15 +90,14 @@ def update_meal(meal_id: str, meal_description: str = None,
 
 def delete_meal(meal_id: str):
     """Delete a meal and its items. Returns the deleted meal row."""
-    # Delete items first in case the FK isn't set to cascade.
     delete("meal_items", {"meal_id": f"eq.{meal_id}"})
     result = delete("meals", {"id": f"eq.{meal_id}"})
     return result[0] if result else None
 
 
-def add_items_to_meal(meal_id: str, items: list):
+def add_items_to_meal(meal_id: str, items: list, user_id: str = None):
     """Append items to an existing meal and refresh the meal's cached totals."""
-    rows = [{**_clean_item(it), "meal_id": meal_id} for it in items]
+    rows = [{**_clean_item(it, user_id), "meal_id": meal_id} for it in items]
     if not rows:
         return []
     inserted = insert("meal_items", rows)
@@ -109,8 +115,7 @@ def delete_meal_item(item_id: str):
 
 
 def recalculate_meal_totals(meal_id: str):
-    """Re-sum a meal's items and write the totals back onto the meal row.
-    Call this after any direct mutation of meal_items."""
+    """Re-sum a meal's items and write the totals back onto the meal row."""
     items = query("meal_items", {"meal_id": f"eq.{meal_id}"})
     totals = _sum_items(items)
     result = update("meals", {"id": f"eq.{meal_id}"}, {
@@ -135,20 +140,18 @@ def get_meal(meal_id: str):
 
 def get_daily_summary(user_id: str, target_date: str = None):
     """Get a day's meals with totals and remaining macro budget.
-    `target_date` is YYYY-MM-DD in the user's timezone; defaults to today.
-    Totals are summed from the cached *_total columns on each meal row."""
+    `target_date` is YYYY-MM-DD; defaults to today."""
 
     user = get_user_by_id(user_id)
     if not user:
         return None
 
-    tz = ZoneInfo(user.get("timezone") or DEFAULT_TZ)
     if target_date:
         day = datetime.strptime(target_date, "%Y-%m-%d").date()
     else:
-        day = datetime.now(tz).date()
+        day = _today()
 
-    start = datetime.combine(day, datetime.min.time(), tzinfo=tz)
+    start = datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc)
     end = start + timedelta(days=1)
 
     meals = query("meals", {
@@ -172,10 +175,10 @@ def get_daily_summary(user_id: str, target_date: str = None):
             "fat_g": user["fat_target"],
         },
         "remaining": {
-            "calories": round(user["tdee"] - totals["calories"], 1),
-            "protein_g": round(user["protein_target"] - totals["protein_g"], 1),
-            "carbs_g": round(user["carbs_target"] - totals["carbs_g"], 1),
-            "fat_g": round(user["fat_target"] - totals["fat_g"], 1),
+            "calories": round(float(user["tdee"] or 0) - totals["calories"], 1),
+            "protein_g": round(float(user["protein_target"] or 0) - totals["protein_g"], 1),
+            "carbs_g": round(float(user["carbs_target"] or 0) - totals["carbs_g"], 1),
+            "fat_g": round(float(user["fat_target"] or 0) - totals["fat_g"], 1),
         },
     }
 
@@ -183,11 +186,9 @@ def get_daily_summary(user_id: str, target_date: str = None):
 def get_meal_history(user_id: str, days: int = 7):
     """Fetch meals from the last N days (inclusive of today), newest first."""
 
-    user = get_user_by_id(user_id)
-    tz = ZoneInfo((user or {}).get("timezone") or DEFAULT_TZ)
-    today = datetime.now(tz).date()
+    today = _today()
     start = datetime.combine(today - timedelta(days=days - 1),
-                             datetime.min.time(), tzinfo=tz)
+                             datetime.min.time(), tzinfo=timezone.utc)
 
     return query("meals", {
         "user_id": f"eq.{user_id}",
@@ -198,15 +199,13 @@ def get_meal_history(user_id: str, days: int = 7):
 
 
 def get_meals_in_range(user_id: str, start_date: str, end_date: str):
-    """Fetch meals between two YYYY-MM-DD dates (inclusive) in user's timezone."""
-    user = get_user_by_id(user_id)
-    tz = ZoneInfo((user or {}).get("timezone") or DEFAULT_TZ)
+    """Fetch meals between two YYYY-MM-DD dates (inclusive)."""
     start = datetime.combine(
         datetime.strptime(start_date, "%Y-%m-%d").date(),
-        datetime.min.time(), tzinfo=tz)
+        datetime.min.time(), tzinfo=timezone.utc)
     end = datetime.combine(
         datetime.strptime(end_date, "%Y-%m-%d").date() + timedelta(days=1),
-        datetime.min.time(), tzinfo=tz)
+        datetime.min.time(), tzinfo=timezone.utc)
 
     return query("meals", {
         "user_id": f"eq.{user_id}",
@@ -224,7 +223,7 @@ def save_frequent_meal(user_id: str, alias: str, items: list):
     data = {
         "user_id": user_id,
         "alias": alias.strip(),
-        "meal_items_json": [_clean_item(it) for it in items],
+        "meal_items_json": [_clean_item(it, user_id) for it in items],
     }
     result = insert("user_frequent_meals", data)
     return result[0] if result else None
@@ -279,22 +278,48 @@ def log_frequent_meal(user_id: str, frequent_meal_id: str,
 
 # ---------- helpers ----------
 
-def _clean_item(item: dict):
-    """Whitelist item fields and coerce numeric ones to float so Gemini's
-    function-call args (which may arrive as strings) round-trip cleanly."""
-    return {
-        "food_name": item["food_name"],
-        "quantity": float(item.get("quantity") or 0) or None,
-        "unit": item.get("unit"),
-        "calories": float(item.get("calories") or 0),
-        "protein_g": float(item.get("protein_g") or 0),
-        "carbs_g": float(item.get("carbs_g") or 0),
-        "fat_g": float(item.get("fat_g") or 0),
+def _clean_item(item: dict, user_id: str = None):
+    """Whitelist item fields, coerce numerics, and link to the foods table."""
+    calories = float(item.get("calories") or 0)
+    protein_g = float(item.get("protein_g") or 0)
+    carbs_g = float(item.get("carbs_g") or 0)
+    fat_g = float(item.get("fat_g") or 0)
+    quantity = float(item.get("quantity") or 0) or None
+    unit = item.get("unit")
+    food_name = item["food_name"]
+
+    # Look up or create the canonical food entry
+    food_id = None
+    if user_id:
+        food = get_or_create_food(
+            user_id=user_id,
+            name=food_name,
+            calories=calories,
+            protein_g=protein_g,
+            carbs_g=carbs_g,
+            fat_g=fat_g,
+            quantity=quantity,
+            unit=unit,
+        )
+        if food:
+            food_id = food["id"]
+
+    result = {
+        "food_name": food_name,
+        "quantity": quantity,
+        "unit": unit,
+        "calories": calories,
+        "protein_g": protein_g,
+        "carbs_g": carbs_g,
+        "fat_g": fat_g,
     }
+    if food_id:
+        result["food_id"] = food_id
+    return result
 
 
 def _sum_items(items):
-    """Sum a list of meal_items dicts (keys: calories, protein_g, ...)."""
+    """Sum a list of meal_items dicts."""
     totals = {"calories": 0.0, "protein_g": 0.0, "carbs_g": 0.0, "fat_g": 0.0}
     for it in items:
         totals["calories"] += float(it.get("calories") or 0)
@@ -313,9 +338,3 @@ def _sum_meal_totals(meals):
         totals["carbs_g"] += float(m.get("carbs_total") or 0)
         totals["fat_g"] += float(m.get("fat_total") or 0)
     return {k: round(v, 1) for k, v in totals.items()}
-
-
-def _now_in_user_tz(user_id: str):
-    user = get_user_by_id(user_id)
-    tz = ZoneInfo((user or {}).get("timezone") or DEFAULT_TZ)
-    return datetime.now(tz)

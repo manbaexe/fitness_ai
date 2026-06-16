@@ -1,8 +1,11 @@
-"""Tool definitions for the Gemini function-calling agent.
+"""Tool definitions for the NVIDIA NIM function-calling agent.
 
-Each tool wraps a service-layer function and declares its schema so Gemini
+Each tool wraps a service-layer function and declares its schema so the LLM
 can invoke it via structured function calls. The `execute` dispatcher at the
 bottom maps function-call names to their implementations.
+
+NOTE: Schemas are kept flat/simple to avoid template-engine issues on
+NVIDIA NIM endpoints (no nested "items" key, no empty "required" arrays).
 """
 
 from services.meal_service import (
@@ -12,25 +15,16 @@ from services.meal_service import (
     save_frequent_meal, get_frequent_meals, get_frequent_meal_by_alias,
     delete_frequent_meal, log_frequent_meal,
 )
+from services.food_service import list_foods
 from services.user_service import (
     create_user, update_user_profile, get_user_by_id,
 )
 
-# ---------- Tool schemas (Gemini function declarations) ----------
-
-ITEM_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "food_name": {"type": "string", "description": "Name of the food item"},
-        "quantity": {"type": "number", "description": "Amount of the food"},
-        "unit": {"type": "string", "description": "Unit of measurement (g, ml, cup, piece, etc.)"},
-        "calories": {"type": "number", "description": "Calories in kcal"},
-        "protein_g": {"type": "number", "description": "Protein in grams"},
-        "carbs_g": {"type": "number", "description": "Carbohydrates in grams"},
-        "fat_g": {"type": "number", "description": "Fat in grams"},
-    },
-    "required": ["food_name", "calories", "protein_g", "carbs_g", "fat_g"],
-}
+# ---------- Tool schemas (OpenAI function format) ----------
+# NVIDIA NIM template engines choke on:
+#   - "required": [] (empty array)
+#   - nested objects with "items" key (conflicts with .items() in Jinja)
+# So we use "type": "string" for complex nested data and parse JSON in dispatch.
 
 TOOL_DECLARATIONS = [
     # ---------- meal logging ----------
@@ -38,8 +32,9 @@ TOOL_DECLARATIONS = [
         "name": "log_meal",
         "description": (
             "Log a new meal for the user. Estimate calories and macros for each "
-            "item based on standard nutritional data. Always include items with "
-            "their macros broken down."
+            "food item based on standard nutritional data. The items_json field "
+            "must be a JSON array of objects with keys: food_name, quantity, unit, "
+            "calories, protein_g, carbs_g, fat_g."
         ),
         "parameters": {
             "type": "object",
@@ -48,10 +43,13 @@ TOOL_DECLARATIONS = [
                     "type": "string",
                     "description": "Short description of the overall meal (e.g. 'Chicken rice bowl')",
                 },
-                "items": {
-                    "type": "array",
-                    "items": ITEM_SCHEMA,
-                    "description": "List of food items with nutritional info",
+                "items_json": {
+                    "type": "string",
+                    "description": (
+                        'JSON array of food items. Example: '
+                        '[{"food_name":"rice","quantity":200,"unit":"g",'
+                        '"calories":260,"protein_g":5,"carbs_g":56,"fat_g":0.5}]'
+                    ),
                 },
                 "meal_type": {
                     "type": "string",
@@ -60,13 +58,10 @@ TOOL_DECLARATIONS = [
                 },
                 "logged_for": {
                     "type": "string",
-                    "description": (
-                        "ISO-8601 timestamp for when the meal was eaten. "
-                        "Omit to default to the current time."
-                    ),
+                    "description": "ISO-8601 timestamp for when the meal was eaten. Omit for now.",
                 },
             },
-            "required": ["meal_description", "items"],
+            "required": ["meal_description", "items_json"],
         },
     },
     {
@@ -103,18 +98,20 @@ TOOL_DECLARATIONS = [
     },
     {
         "name": "add_items_to_meal",
-        "description": "Add more food items to an existing meal.",
+        "description": (
+            "Add more food items to an existing meal. items_json is a JSON array "
+            "of objects with keys: food_name, quantity, unit, calories, protein_g, carbs_g, fat_g."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "meal_id": {"type": "string", "description": "ID of the meal to add items to"},
-                "items": {
-                    "type": "array",
-                    "items": ITEM_SCHEMA,
-                    "description": "Food items to append",
+                "items_json": {
+                    "type": "string",
+                    "description": "JSON array of food item objects to append",
                 },
             },
-            "required": ["meal_id", "items"],
+            "required": ["meal_id", "items_json"],
         },
     },
     {
@@ -143,12 +140,9 @@ TOOL_DECLARATIONS = [
             "properties": {
                 "target_date": {
                     "type": "string",
-                    "description": (
-                        "Date in YYYY-MM-DD format. Omit for today."
-                    ),
+                    "description": "Date in YYYY-MM-DD format. Omit for today.",
                 },
             },
-            "required": [],
         },
     },
     {
@@ -166,7 +160,6 @@ TOOL_DECLARATIONS = [
                     "description": "Number of days to look back (default 7)",
                 },
             },
-            "required": [],
         },
     },
     {
@@ -195,15 +188,14 @@ TOOL_DECLARATIONS = [
             "properties": {
                 "alias": {
                     "type": "string",
-                    "description": "Short name for the saved meal (e.g. 'protein shake', 'office lunch')",
+                    "description": "Short name for the saved meal (e.g. 'protein shake')",
                 },
-                "items": {
-                    "type": "array",
-                    "items": ITEM_SCHEMA,
-                    "description": "Food items that make up this meal",
+                "items_json": {
+                    "type": "string",
+                    "description": "JSON array of food item objects that make up this meal",
                 },
             },
-            "required": ["alias", "items"],
+            "required": ["alias", "items_json"],
         },
     },
     {
@@ -215,7 +207,6 @@ TOOL_DECLARATIONS = [
         "parameters": {
             "type": "object",
             "properties": {},
-            "required": [],
         },
     },
     {
@@ -290,44 +281,42 @@ TOOL_DECLARATIONS = [
     {
         "name": "update_user_profile",
         "description": (
-            "Update the user's profile (weight, height, age, activity level, goal, "
-            "or timezone). TDEE and macros are recalculated if body stats change."
+            "Update the user's profile. Pass a JSON string with fields to update. "
+            "Valid keys: weight_kg, height_cm, age, activity_level, goal, timezone. "
+            "TDEE and macros are recalculated if body stats change."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "updates": {
-                    "type": "object",
-                    "description": (
-                        "Fields to update. Valid keys: weight_kg, height_cm, age, "
-                        "activity_level, goal, timezone"
-                    ),
-                    "properties": {
-                        "weight_kg": {"type": "number"},
-                        "height_cm": {"type": "number"},
-                        "age": {"type": "integer"},
-                        "activity_level": {
-                            "type": "string",
-                            "enum": ["sedentary", "light", "moderate", "active", "very_active"],
-                        },
-                        "goal": {"type": "string", "enum": ["cut", "maintain", "bulk"]},
-                        "timezone": {"type": "string"},
-                    },
+                "updates_json": {
+                    "type": "string",
+                    "description": 'JSON object of fields to update, e.g. {"weight_kg": 75, "goal": "bulk"}',
                 },
             },
-            "required": ["updates"],
+            "required": ["updates_json"],
         },
     },
     {
         "name": "get_user_profile",
         "description": (
             "Get the user's profile including body stats, TDEE, and macro targets. "
-            "Use to answer 'what are my macros', 'show my profile', 'what's my TDEE'."
+            "Use to answer 'what are my macros', 'show my profile', 'what is my TDEE'."
         ),
         "parameters": {
             "type": "object",
             "properties": {},
-            "required": [],
+        },
+    },
+    {
+        "name": "list_my_foods",
+        "description": (
+            "List all foods the user has logged before with their default macros. "
+            "Use to answer 'what foods do I have saved', 'show my foods', "
+            "'what have I eaten before'."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {},
         },
     },
 ]
@@ -335,16 +324,19 @@ TOOL_DECLARATIONS = [
 
 # ---------- Tool execution ----------
 
+import json as _json
+
+
 def execute(function_name: str, args: dict, user_id: str) -> dict:
-    """Dispatch a Gemini function call to the appropriate service function.
+    """Dispatch a function call to the appropriate service function.
 
     Args:
-        function_name: The tool name from Gemini's function call.
-        args: The arguments dict from Gemini's function call.
+        function_name: The tool name from the model's function call.
+        args: The arguments dict from the function call.
         user_id: The authenticated user's ID (injected by the agent layer).
 
     Returns:
-        A dict with the result to send back to Gemini as a function response.
+        A dict with the result to send back as a function response.
     """
 
     try:
@@ -356,15 +348,26 @@ def execute(function_name: str, args: dict, user_id: str) -> dict:
         return {"status": "error", "message": f"Internal error: {type(e).__name__}: {e}"}
 
 
+def _parse_items(items_json) -> list:
+    """Parse items_json into a list of dicts.
+    The model may send it as a JSON string OR as an already-parsed list."""
+    if not items_json:
+        return []
+    if isinstance(items_json, list):
+        return items_json
+    return _json.loads(items_json)
+
+
 def _dispatch(function_name: str, args: dict, user_id: str):
     """Route function calls to service methods."""
 
     # --- Meal logging ---
     if function_name == "log_meal":
+        items = _parse_items(args["items_json"])
         return log_meal(
             user_id=user_id,
             meal_description=args["meal_description"],
-            items=args["items"],
+            items=items,
             meal_type=args.get("meal_type"),
             logged_for=args.get("logged_for"),
         )
@@ -381,7 +384,8 @@ def _dispatch(function_name: str, args: dict, user_id: str):
         return delete_meal(meal_id=args["meal_id"])
 
     if function_name == "add_items_to_meal":
-        return add_items_to_meal(meal_id=args["meal_id"], items=args["items"])
+        items = _parse_items(args["items_json"])
+        return add_items_to_meal(meal_id=args["meal_id"], items=items, user_id=user_id)
 
     if function_name == "delete_meal_item":
         return delete_meal_item(item_id=args["item_id"])
@@ -394,7 +398,7 @@ def _dispatch(function_name: str, args: dict, user_id: str):
         )
 
     if function_name == "get_meal_history":
-        return get_meal_history(user_id=user_id, days=args.get("days", 7))
+        return get_meal_history(user_id=user_id, days=int(args.get("days", 7)))
 
     if function_name == "get_meals_in_range":
         return get_meals_in_range(
@@ -405,10 +409,11 @@ def _dispatch(function_name: str, args: dict, user_id: str):
 
     # --- Frequent meals ---
     if function_name == "save_frequent_meal":
+        items = _parse_items(args["items_json"])
         return save_frequent_meal(
             user_id=user_id,
             alias=args["alias"],
-            items=args["items"],
+            items=items,
         )
 
     if function_name == "get_frequent_meals":
@@ -443,9 +448,15 @@ def _dispatch(function_name: str, args: dict, user_id: str):
         )
 
     if function_name == "update_user_profile":
-        return update_user_profile(user_id=user_id, updates=args["updates"])
+        updates = args["updates_json"]
+        if isinstance(updates, str):
+            updates = _json.loads(updates)
+        return update_user_profile(user_id=user_id, updates=updates)
 
     if function_name == "get_user_profile":
         return get_user_by_id(user_id)
+
+    if function_name == "list_my_foods":
+        return list_foods(user_id=user_id)
 
     raise ValueError(f"Unknown function: {function_name}")
