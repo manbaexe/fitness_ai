@@ -27,7 +27,6 @@ def _send_telegram_message(chat_id: int, text: str):
         client.post(f"{api}/sendMessage", json={
             "chat_id": chat_id,
             "text": text,
-            "parse_mode": "Markdown",
         })
 
 
