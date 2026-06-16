@@ -1,3 +1,4 @@
+import os
 import httpx
 from config import SUPABASE_URL, SUPABASE_KEY
 
@@ -10,8 +11,12 @@ HEADERS = {
     "Prefer": "return=representation"
 }
 
+# Use Zscaler cert locally if it exists, otherwise use system defaults
+_cert_path = os.getenv("SSL_CERT_FILE", r"C:\certs\zscaler.pem")
+_verify = _cert_path if os.path.exists(_cert_path) else True
+
 def get_client():
-    return httpx.Client(base_url=f"{SUPABASE_URL}/rest/v1", headers=HEADERS,verify="C:\\certs\\zscaler.pem")
+    return httpx.Client(base_url=f"{SUPABASE_URL}/rest/v1", headers=HEADERS, verify=_verify)
 
 def query(table: str, params: dict = None):
     with get_client() as client:
