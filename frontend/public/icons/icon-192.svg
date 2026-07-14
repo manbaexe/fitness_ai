@@ -1,0 +1,5 @@
+<!-- Placeholder icon — replace with actual app icon -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" width="192" height="192">
+  <rect width="192" height="192" rx="40" fill="#16a34a"/>
+  <text x="96" y="120" text-anchor="middle" font-size="80" fill="white">🏋️</text>
+</svg>

@@ -38,3 +38,10 @@ desktop.ini
 *.crt
 *.key
 *.p12
+
+# ─── Node / Frontend ────────────────────────────────────
+node_modules/
+.next/
+out/
+frontend/.next/
+frontend/node_modules/
